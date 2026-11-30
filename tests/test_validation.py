@@ -1,7 +1,27 @@
+from datetime import date
 from pathlib import Path
-
+from collections import Counter
 from healthcare_pipeline.ingestion import load_hospital_a_claims, load_claims
 from healthcare_pipeline.validation import *
+from decimal import Decimal
+from hypothesis import given, settings, strategies as st
+from pyspark.sql.types import (
+    StructType,
+    StructField,
+    DecimalType,
+    StringType,
+    DateType
+)
+
+MONETARY_SCHEMA = StructType([
+    StructField("billed_amount", DecimalType(12, 2), False),
+    StructField("approved_amount", DecimalType(12, 2), True),
+])
+
+STATUS_SCHEMA = StructType([
+    StructField("status", StringType(), False),
+    StructField("approved_amount", DecimalType(12, 2), True),
+])
 
 def test_missing_required_fields_condition(spark):
     project_root = Path(__file__).resolve().parent.parent
@@ -206,3 +226,317 @@ def test_validate_claims(spark):
     )
 
     assert len(valid_rows) + len(invalid_rows) == df.count()
+
+@st.composite
+def valid_monetary_claims(draw):
+    billed = draw(st.decimals(
+        min_value=Decimal("0.00"),
+        max_value=Decimal("10000.00"),
+        places=2,
+    ))
+
+    approved = draw(
+        st.one_of(
+            st.none(),
+            st.decimals(
+                min_value=Decimal("0.00"),
+                max_value=billed,
+                places=2,
+            ),
+        )
+    )
+
+    return billed, approved
+
+
+@st.composite
+def monetary_claims(draw):
+    billed = draw(st.decimals(
+        min_value=Decimal("-1000.00"),
+        max_value=Decimal("10000.00"),
+        places=2,
+    ))
+
+    approved = draw(
+        st.one_of(
+            st.none(),
+            st.decimals(
+                min_value=Decimal("-1000.00"),
+                max_value=Decimal("12000.00"),
+                places=2,
+            ),
+        )
+    )
+
+    return billed, approved
+
+@given(values=st.lists(monetary_claims(), min_size=1, max_size=100))
+@settings(max_examples=20, deadline=None)
+def test_monetary_constraints_property(spark, values):
+    df = spark.createDataFrame(values, schema=MONETARY_SCHEMA)
+
+    actual = [
+        row.invalid
+        for row in df.select(
+            monetary_constraints_condition().alias("invalid")
+        ).collect()
+    ]
+
+    expected = [
+        billed < 0
+        or (
+            approved is not None
+            and (approved < 0 or approved > billed)
+        )
+        for billed, approved in values
+    ]
+
+    assert actual == expected
+
+@given(
+    values=st.lists(
+        st.tuples(
+            st.sampled_from(["Pending", "Approved", "Denied", "Unknown"]),
+            st.one_of(
+                st.none(),
+                st.decimals(
+                    min_value=Decimal("-100.00"),
+                    max_value=Decimal("10000.00"),
+                    places=2,
+                ),
+            ),
+        ),
+        min_size=1,
+        max_size=100,
+    )
+)
+@settings(max_examples=20, deadline=None)
+def test_status_constraints_property(spark, values):
+    df = spark.createDataFrame(values, schema=STATUS_SCHEMA)
+
+    actual = [
+        row.invalid
+        for row in df.select(
+            status_constraints_condition().alias("invalid")
+        ).collect()
+    ]
+
+    expected = [
+        status not in ("Pending", "Approved", "Denied")
+        or (status == "Denied" and approved != Decimal("0.00"))
+        or (status == "Pending" and approved is not None)
+        or (status == "Approved" and approved is None)
+        for status, approved in values
+    ]
+
+    assert actual == expected
+
+@given(
+    sources=st.lists(
+        st.sampled_from([
+            "hospital_a",
+            "hospital_b",
+            "hospital_c",
+            "hospital_d",
+            "",
+            "invalid",
+        ]),
+        min_size=1,
+        max_size=100,
+    )
+)
+@settings(max_examples=20, deadline=None)
+def test_valid_sources_property(spark, sources):
+    df = spark.createDataFrame(
+        [(source,) for source in sources],
+        ["source"],
+    )
+
+    actual = [
+        row.invalid
+        for row in df.select(
+            valid_sources_condition().alias("invalid")
+        ).collect()
+    ]
+
+    expected = [
+        source not in ("hospital_a", "hospital_b", "hospital_c")
+        for source in sources
+    ]
+
+    assert actual == expected
+
+REQUIRED_FIELDS_SCHEMA = StructType([
+    StructField("claim_id", StringType(), True),
+    StructField("patient_id", StringType(), True),
+    StructField("provider_id", StringType(), True),
+    StructField("service_date", DateType(), True),
+    StructField("procedure_code", StringType(), True),
+    StructField("billed_amount", DecimalType(12, 2), True),
+    StructField("status", StringType(), True),
+    StructField("source", StringType(), True),
+])
+
+REQUIRED_FIELD_TYPES = {
+    "claim_id": StringType(),
+    "patient_id": StringType(),
+    "provider_id": StringType(),
+    "service_date": DateType(),
+    "procedure_code": StringType(),
+    "billed_amount": DecimalType(12, 2),
+    "status": StringType(),
+    "source": StringType(),
+}
+
+@given(
+    field=st.sampled_from(REQUIRED_FIELDS),
+    blank=st.booleans(),
+)
+@settings(max_examples=20, deadline=None)
+def test_missing_required_fields_property(spark, field, blank):
+    values = {
+        "claim_id": "CLM001",
+        "patient_id": "PAT001",
+        "provider_id": "PROV001",
+        "service_date": date(2026, 1, 1),
+        "procedure_code": "PROC001",
+        "billed_amount": Decimal("100.00"),
+        "status": "Approved",
+        "source": "hospital_a",
+    }
+
+    if isinstance(REQUIRED_FIELD_TYPES[field], StringType) and blank:
+        values[field] = "   "
+    else:
+        values[field] = None
+
+    df = spark.createDataFrame([values], schema=REQUIRED_FIELDS_SCHEMA)
+
+    assert df.filter(
+        missing_required_fields_condition(df)
+    ).count() == 1
+
+VALIDATION_SCHEMA = StructType([
+    StructField("test_id", StringType(), False),
+    StructField("claim_id", StringType(), False),
+    StructField("patient_id", StringType(), False),
+    StructField("provider_id", StringType(), False),
+    StructField("service_date", DateType(), False),
+    StructField("procedure_code", StringType(), False),
+    StructField("billed_amount", DecimalType(12, 2), False),
+    StructField("approved_amount", DecimalType(12, 2), True),
+    StructField("status", StringType(), False),
+    StructField("source", StringType(), False),
+])
+
+@given(
+    claims=st.lists(
+        st.fixed_dictionaries({
+            "claim_id": st.sampled_from(["CLM001", "CLM002", "CLM003"]),
+            "billed_amount": st.decimals(
+                min_value=Decimal("-100.00"),
+                max_value=Decimal("1000.00"),
+                places=2,
+            ),
+            "approved_amount": st.one_of(
+                st.none(),
+                st.decimals(
+                    min_value=Decimal("-100.00"),
+                    max_value=Decimal("1200.00"),
+                    places=2,
+                ),
+            ),
+            "status": st.sampled_from([
+                "Pending", "Approved", "Denied", "Unknown"
+            ]),
+            "source": st.sampled_from([
+                "hospital_a", "hospital_b", "hospital_c", "invalid"
+            ]),
+        }),
+        min_size=1,
+        max_size=30,
+    )
+)
+@settings(max_examples=20, deadline=None)
+def test_validate_claims_property(spark, claims):
+    rows = []
+
+    for index, claim in enumerate(claims):
+        rows.append({
+            **claim,
+            "test_id": str(index),
+            "patient_id": "PAT001",
+            "provider_id": "PROV001",
+            "service_date": date(2026, 1, 1),
+            "procedure_code": "PROC001",
+        })
+
+    df = spark.createDataFrame(rows, schema=VALIDATION_SCHEMA)
+    valid_claims, invalid_claims = validate_claims(df)
+
+    duplicate_ids = {
+        claim_id
+        for claim_id, count in Counter(
+            claim["claim_id"] for claim in claims
+        ).items()
+        if count > 1
+    }
+
+    expected_reasons = {}
+
+    for index, claim in enumerate(claims):
+        reasons = []
+
+        billed = claim["billed_amount"]
+        approved = claim["approved_amount"]
+        status = claim["status"]
+
+        if billed < 0 or (
+            approved is not None
+            and (approved < 0 or approved > billed)
+        ):
+            reasons.append("invalid_monetary_values")
+
+        if (
+            status not in ("Pending", "Approved", "Denied")
+            or (status == "Denied" and approved != Decimal("0.00"))
+            or (status == "Pending" and approved is not None)
+            or (status == "Approved" and approved is None)
+        ):
+            reasons.append("invalid_status")
+
+        if claim["source"] not in (
+            "hospital_a", "hospital_b", "hospital_c"
+        ):
+            reasons.append("invalid_source")
+
+        if claim["claim_id"] in duplicate_ids:
+            reasons.append("duplicate_claim_id")
+
+        expected_reasons[str(index)] = reasons
+
+    actual_valid_ids = {
+        row.test_id for row in valid_claims.select("test_id").collect()
+    }
+
+    actual_invalid_reasons = {
+        row.test_id: set(row.rejection_reasons)
+        for row in invalid_claims.select(
+            "test_id", "rejection_reasons"
+        ).collect()
+    }
+
+    expected_valid_ids = {
+        test_id
+        for test_id, reasons in expected_reasons.items()
+        if not reasons
+    }
+
+    expected_invalid_reasons = {
+        test_id: set(reasons)
+        for test_id, reasons in expected_reasons.items()
+        if reasons
+    }
+
+    assert actual_valid_ids == expected_valid_ids
+    assert actual_invalid_reasons == expected_invalid_reasons
