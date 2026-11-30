@@ -24,16 +24,28 @@ def claim_metrics(grouped_claims: GroupedData, additional_metrics=()) -> DataFra
                 when(col("status").isin("Approved", "Denied"), 1)
             ).alias("resolved_claims"),
             sum("billed_amount").alias("total_billed"),
-            sum("approved_amount").alias("total_approved"),
+            sum(
+                when(col("status").isin("Approved", "Denied"), col("billed_amount"))
+            ).alias("total_resolved_billed"),
+            sum(
+                when(col("status").isin("Approved", "Denied"),
+                     col("approved_amount"))
+            ).alias("total_approved_amount"),
             *additional_metrics
         )
         .withColumn(
             "approval_rate",
-            col("approved_claims") / col("resolved_claims")
+            when(
+                col("resolved_claims") > 0,
+                col("approved_claims") / col("resolved_claims")
+            )
         )
         .withColumn(
             "approved_amount_ratio",
-            col("total_approved") / col("total_billed")
+            when(
+                col("total_billed") > 0,
+                col("total_approved_amount") / col("total_resolved_billed")
+            )
         )
     )
 
