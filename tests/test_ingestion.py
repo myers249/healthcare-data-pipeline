@@ -1,3 +1,4 @@
+import pytest
 from pathlib import Path
 import csv
 import tempfile
@@ -8,31 +9,36 @@ from healthcare_pipeline.ingestion import load_hospital_a_claims, load_claims
 from hypothesis import given, settings, strategies as st
 from healthcare_pipeline.schemas import claims_schema
 
-def test_load_hospital_a_claims():
-    project_root = Path(__file__).resolve().parent.parent
-    claims_path = project_root / "data" / "raw" / "hospital_a" / "claims.csv"
 
-    spark = (
-        SparkSession.builder
-        .appName("TestHospitalAIngestion")
-        .master("local[1]")
-        .getOrCreate()
+@pytest.mark.parametrize(
+    "filename, expected_count",
+    [
+        ("claims.csv", 2),
+        ("claims_002.csv", 25),
+        ("claims_003.csv", 30),
+        ("claims_004.csv", 25),
+    ],
+)
+def test_load_hospital_a_claims(spark, filename, expected_count):
+    project_root = Path(__file__).resolve().parent.parent
+    claims_path = (
+        project_root / "data" / "raw" / "hospital_a" / filename
     )
 
-    try:
-        df = load_hospital_a_claims(spark, str(claims_path))
+    df = load_hospital_a_claims(spark, str(claims_path))
 
-        assert df.count() == 2
-        assert df.columns[-1] == "source"
+    assert df.count() == expected_count
+    assert df.columns == claims_schema.fieldNames()
 
-        sources = [row["source"] for row in df.select("source").distinct().collect()]
-        assert sources == ["hospital_a"]
+    sources = [
+        row["source"]
+        for row in df.select("source").distinct().collect()
+    ]
+    assert sources == ["hospital_a"]
 
-        assert df.schema["service_date"].dataType.typeName() == "date"
-        assert df.schema["billed_amount"].dataType.typeName() == "decimal"
+    assert df.schema["service_date"].dataType.typeName() == "date"
+    assert df.schema["billed_amount"].dataType.typeName() == "decimal"
 
-    finally:
-        spark.stop()
 
 def test_load_claims_empty_file(spark, tmp_path):
     path = tmp_path / "claims.csv"

@@ -1,3 +1,4 @@
+import pytest
 from datetime import date
 from pathlib import Path
 from collections import Counter
@@ -226,6 +227,47 @@ def test_validate_claims(spark):
     )
 
     assert len(valid_rows) + len(invalid_rows) == df.count()
+
+
+@pytest.mark.parametrize(
+    "filename, expected_valid, expected_invalid",
+    [
+        ("claims.csv", 2, 0),
+        ("claims_002.csv", 25, 0),
+        ("claims_003.csv", 30, 0),
+        ("claims_004.csv", 15, 10),
+    ],
+)
+def test_validate_hospital_a_datasets(
+        spark, filename, expected_valid, expected_invalid
+):
+    project_root = Path(__file__).resolve().parent.parent
+    claims_path = (
+            project_root / "data" / "raw" / "hospital_a" / filename
+    )
+
+    df = load_hospital_a_claims(spark, str(claims_path))
+    valid_claims, invalid_claims = validate_claims(df)
+
+    assert valid_claims.count() == expected_valid
+    assert invalid_claims.count() == expected_invalid
+
+    assert valid_claims.count() + invalid_claims.count() == df.count()
+
+
+    if filename == "claims_004.csv":
+        rejection_reasons = Counter(
+            reason
+            for row in invalid_claims.select("rejection_reasons").collect()
+            for reason in row.rejection_reasons
+        )
+
+        assert rejection_reasons == Counter({
+            "missing_required_fields": 2,
+            "invalid_monetary_values": 4,
+            "invalid_status": 2,
+            "duplicate_claim_id": 2,
+        })
 
 @st.composite
 def valid_monetary_claims(draw):
