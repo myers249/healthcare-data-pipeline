@@ -1,9 +1,13 @@
+import pytest
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
 import calendar
 
 from pytest import approx
 from hypothesis import settings, given, strategies as st
+from healthcare_pipeline.ingestion import load_hospital_a_claims
+from healthcare_pipeline.validation import validate_claims
 
 from pyspark.sql.types import (
     StructType,
@@ -970,3 +974,75 @@ def test_regional_analytics_calculates_status_metrics(spark, dataset):
         assert row.denied_claims == values["denied"]
         assert row.resolved_claims == values["resolved"]
         assert row.total_approved_amount == expected_approved_amount
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "claims.csv",
+        "claims_002.csv",
+        "claims_003.csv",
+        "claims_004.csv",
+    ],
+)
+def test_generate_gold_from_hospital_a_datasets(spark, filename):
+    project_root = Path(__file__).resolve().parent.parent
+    claims_path = (
+        project_root / "data" / "raw" / "hospital_a" / filename
+    )
+
+    claims = load_hospital_a_claims(spark, str(claims_path))
+    valid_claims, invalid_claims = validate_claims(claims)
+
+    gold = generate_gold(valid_claims)
+
+    valid_rows = valid_claims.collect()
+
+    expected_count = len(valid_rows)
+    expected_billed = sum(
+        (row.billed_amount for row in valid_rows),
+        Decimal("0.00"),
+    )
+    expected_resolved_billed = sum(
+        (
+            row.billed_amount
+            for row in valid_rows
+            if row.status in ("Approved", "Denied")
+        ),
+        Decimal("0.00"),
+    )
+    expected_approved_amount = sum(
+        (
+            row.approved_amount
+            for row in valid_rows
+            if row.status in ("Approved", "Denied")
+        ),
+        Decimal("0.00"),
+    )
+
+    for dataset in gold.values():
+        assert sum(row.total_claims for row in dataset.collect()) == expected_count
+
+        rows = dataset.collect()
+
+        assert sum(
+            (row.total_billed for row in rows),
+            Decimal("0.00"),
+        ) == expected_billed
+
+        assert sum(
+            (
+                row.total_resolved_billed
+                for row in rows
+                if row.total_resolved_billed is not None
+            ),
+            Decimal("0.00"),
+        ) == expected_resolved_billed
+
+        assert sum(
+            (
+                row.total_approved_amount
+                for row in rows
+                if row.total_approved_amount is not None
+            ),
+            Decimal("0.00"),
+        ) == expected_approved_amount
